@@ -1,14 +1,28 @@
 # WOA-erhai: build Windows-ready UEFI for OnePlus Pad 2 Pro (erhai / OPD2413).
 #
-# This workflow is meant to be copied into a FORK of
-# sunflower2333/mu_wide_platforms (at commit 28cd6b1d), because it builds from
-# that repo's tree and needs its stuart-managed submodules. Copy this file into
-# the fork's .github/workflows/ and run it from the Actions tab.
+# Run from a FORK of sunflower2333/mu_wide_platforms (pinned to 28cd6b1d).
+# Put it at .github/workflows/sm8750_oneplus_erhai.yml and trigger from Actions.
 #
-# It applies the erhai ACPI patches from docs/10 & docs/11 before building:
-#   - MADT: GICD/GICR/ITS addresses corrected to the stock DTB, 8 -> 6 CPUs
-#   - DSDT: 6 Processor devices added, OEM ID set to ERHAI
-# The patches are embedded below so the fork needs no extra files.
+# What it fixes, and why (see docs/10 for the full hardware cross-check):
+#
+#   MADT (APIC.aml) shipped GIC addresses from the SM8650 template:
+#       GICD 0x16000000 / GICR 0x16080000 / ITS 0x16040000
+#   The erhai stock DTB (vendor_boot.img) says:
+#       GICD 0x17100000 (0x10000) / GICR 0x17180000 (0x200000) / ITS 0x17140000 (0x20000)
+#   GICR size 0x200000 == 8 * 0x40000, i.e. 8 redistributor frames for 8 CPUs,
+#   which matches both the MADT's 8 GICC entries and the DSDT's 8 processor
+#   objects. Only the addresses are wrong; the CPU count (8) is correct.
+#
+# WHERE EACH TABLE COMES FROM (Platforms/PakalaPkg/Include/ACPI.inc):
+#       APIC.aml <- $(PACKAGE_NAME)/ACPI/builtin/APIC.aml
+#       DSDT.aml <- $(PACKAGE_NAME)/Device/$(TARGET_DEVICE)/ACPI/DSDT.aml
+#   The patch therefore edits builtin/APIC.aml IN PLACE. Writing it into the
+#   device directory would be a silent no-op.
+#
+# DSDT is deliberately NOT touched: the shipped builtin DSDT.aml is 3988 bytes
+# with UFS0/USB0/RHUB/8x ACPI0007, while ACPI/src/DSDT.dsl is a disassembly of
+# an unrelated 1521-byte table. Compiling that .dsl over the real DSDT would
+# delete working devices, so the shipped table is kept.
 name: SM8750 OnePlus Pad 2 Pro (erhai) - WOA
 
 on:
@@ -16,11 +30,12 @@ on:
   push:
     branches: ["main"]
     paths:
-      - 'Platforms/PakalaPkg/Device/oneplus-erhai/**'
+      - 'Platforms/PakalaPkg/ACPI/builtin/APIC.aml'
       - '.github/workflows/sm8750_oneplus_erhai.yml'
 
 env:
   WM_CI_BUILD: true
+  DEVICE: oneplus-erhai
 
 jobs:
   build:
@@ -33,91 +48,129 @@ jobs:
       - name: Install build dependencies
         run: bash scripts/ci_setup.sh
 
-      - name: Apply erhai ACPI patches
+      - name: Show toolchain
+        run: |
+          for t in iasl python3 clang gcc-aarch64-linux-gnu; do
+            command -v "$t" >/dev/null 2>&1 && echo "$t: $(command -v "$t")" || echo "::warning::$t missing"
+          done
+          iasl -v 2>&1 | head -3 || true
+
+      - name: Patch MADT (GIC addresses)
         run: |
           set -euo pipefail
-          DEV=Platforms/PakalaPkg/Device/oneplus-erhai/ACPI
-          BUILTIN=Platforms/PakalaPkg/ACPI
-
-          # --- Patch MADT (APIC.aml) -------------------------------------
-          # GIC fields: GICD 0x17100000, ITS 0x17140000,
-          #             GICR 0x17180000 + n*0x40000 for 6 CPUs.
-          # Drop the 2 extra GICC subtables (8 -> 6), fix table length/checksum.
-          python3 - "$BUILTIN/builtin/APIC.aml" "$DEV/APIC.aml" <<'PY'
+          # ACPI.inc embeds $(PACKAGE_NAME)/ACPI/builtin/APIC.aml -> patch in place.
+          TARGET=Platforms/PakalaPkg/ACPI/builtin/APIC.aml
+          cp "$TARGET" /tmp/APIC.stock.aml
+          python3 - "$TARGET" <<'PY'
           import sys, struct
           from pathlib import Path
-          src, dst = Path(sys.argv[1]), Path(sys.argv[2])
-          d = bytearray(src.read_bytes())
+
+          GICD, GICR, ITS, GICR_STRIDE = 0x17100000, 0x17180000, 0x17140000, 0x40000
+
+          path = Path(sys.argv[1])
+          d = bytearray(path.read_bytes())
           assert d[:4] == b"APIC", "not a MADT table"
-          off = 0x2C
-          subs = []
+          assert struct.unpack_from("<I", d, 4)[0] == len(d), "header length mismatch"
+
+          # MADT header is 36 bytes; in this table the subtable area starts at 0x2C.
+          off, subs = 0x2C, []
           while off + 2 <= len(d):
-              typ, ln = d[off], d[off+1]
+              typ, ln = d[off], d[off + 1]
               assert ln >= 8 and off + ln <= len(d), f"bad subtable at {off:#x}"
               subs.append((typ, off, ln))
               off += ln
-              if typ == 0x0F:
+              if typ == 0x0F:      # GITS is the last subtable
                   break
-          gicc = [(o,l) for t,o,l in subs if t == 0x0B]
-          assert len(gicc) >= 6, f"expected >=6 GICC, got {len(gicc)}"
-          tail = off
-          out = bytearray(d[:0x2C])
-          for i,(so,sl) in enumerate(gicc[:6]):
-              sub = bytearray(d[so:so+sl])
-              struct.pack_into("<Q", sub, 0x3C, 0x17180000 + i*0x40000)
-              out += sub
-          for t,so,sl in subs:
-              sub = bytearray(d[so:so+sl])
+
+          gicc = [(o, l) for t, o, l in subs if t == 0x0B]
+          assert len(gicc) == 8, f"expected 8 GICC (8 CPUs), got {len(gicc)}"
+
+          for i, (so, sl) in enumerate(gicc):
+              # GICR frame for CPU i, and correct MPIDR (Aff0 = i, single cluster).
+              # The shipped table had MPIDR 0x10000/0x10100 for CPUs 6-7, which
+              # is another SoC's cluster-1 layout; erhai DTB says 0x600/0x700.
+              struct.pack_into("<Q", d, so + 0x3C, GICR + i * GICR_STRIDE)
+              struct.pack_into("<Q", d, so + 0x44, i * 0x100)
+          for t, so, sl in subs:
               if t == 0x0C:
-                  struct.pack_into("<Q", sub, 0x08, 0x17100000)
-                  out += sub
+                  struct.pack_into("<Q", d, so + 0x08, GICD)
               elif t == 0x0F:
-                  struct.pack_into("<Q", sub, 0x08, 0x17140000)
-                  out += sub
-          out += d[tail:]
-          struct.pack_into("<I", out, 4, len(out))
-          out[9] = 0
-          out[9] = (-sum(out)) & 0xFF
-          assert (sum(out) & 0xFF) == 0, "checksum failed"
-          dst.parent.mkdir(parents=True, exist_ok=True)
-          dst.write_bytes(out)
-          print(f"MADT patched: {len(out)} bytes, checksum ok")
+                  struct.pack_into("<Q", d, so + 0x08, ITS)
+
+          # Address-only edit: length is unchanged, only the checksum is recomputed.
+          d[9] = 0
+          d[9] = (-sum(d)) & 0xFF
+          assert (sum(d) & 0xFF) == 0, "checksum failed"
+          path.write_bytes(d)
+          print(f"MADT patched in place: {len(d)} bytes, 8 CPUs, checksum ok")
           PY
 
-          # --- Patch DSDT (DSDT.dsl) ------------------------------------
-          # Insert 6 Processor devices and set OEM ID to ERHAI, then compile.
-          python3 - "$BUILTIN/src/DSDT.dsl" "$DEV/DSDT.dsl" <<'PY'
-          import sys
+      - name: Verify MADT
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import struct
           from pathlib import Path
-          src, dst = Path(sys.argv[1]), Path(sys.argv[2])
-          text = src.read_text(encoding="utf-8")
-          text = text.replace(
-              'DefinitionBlock ("", "DSDT", 2, "QCOMM ", "SM8650 ", 0x00000003)',
-              'DefinitionBlock ("", "DSDT", 2, "QCOMM ", "ERHAI  ", 0x00000001)')
-          marker = "    Scope (_SB)\n    {\n"
-          assert marker in text, "no Scope (_SB)"
-          procs = "\n".join(
-              f'        Processor (PR{i:02d}, P{i:02d}, 0x00000000, 0x06)\n'
-              f'        {{\n            Name (_HID, "ACPI0007")\n'
-              f'            Name (_UID, {i})\n            Name (_STA, 0x0F)\n        }}'
-              for i in range(6))
-          text = text.replace(marker, marker + procs + "\n", 1)
-          dst.write_text(text, encoding="utf-8")
-          print(f"DSDT patched: 6 processors, OEM ID ERHAI")
-          PY
 
-          # Compile the patched DSDT. iasl is installed by build_setup.sh.
-          rm -f "$DEV/DSDT.aml"
-          iasl -p "$DEV/DSDT" -tc "$DEV/DSDT.dsl"
-          test -f "$DEV/DSDT.aml"
-          echo "DSDT compiled: $(stat -c%s "$DEV/DSDT.aml") bytes"
+          d = Path("Platforms/PakalaPkg/ACPI/builtin/APIC.aml").read_bytes()
+          assert (sum(d) & 0xFF) == 0, "checksum bad"
+          assert struct.unpack_from("<I", d, 4)[0] == len(d), "length bad"
+
+          off, gicc, gicd, gits = 0x2C, [], [], []
+          mpidr, allowed = [], {9}          # byte 9 is the checksum
+          while off + 2 <= len(d):
+              t, l = d[off], d[off + 1]
+              if t == 0x0B:
+                  # GICC: UID@0x04, GICR base@0x3C, MPIDR@0x44 (ACPI 6.x, 80-byte entry)
+                  gicc.append(struct.unpack_from("<Q", d, off + 0x3C)[0])
+                  mpidr.append(struct.unpack_from("<Q", d, off + 0x44)[0])
+                  allowed.update(range(off + 0x3C, off + 0x4C))
+              elif t == 0x0C:
+                  gicd.append(struct.unpack_from("<Q", d, off + 0x08)[0])
+                  allowed.update(range(off + 0x08, off + 0x10))
+              elif t == 0x0F:
+                  gits.append(struct.unpack_from("<Q", d, off + 0x08)[0])
+                  allowed.update(range(off + 0x08, off + 0x10))
+              off += l
+
+          print(f"length      : {len(d)}")
+          print(f"GICD        : {[hex(x) for x in gicd]}")
+          print(f"GITS        : {[hex(x) for x in gits]}")
+          print(f"GICC count  : {len(gicc)}")
+          print(f"MPIDRs      : {[hex(x) for x in mpidr]}")
+          print(f"GICR frames : {[hex(x) for x in gicc]}")
+
+          assert gicd == [0x17100000], "GICD not corrected"
+          assert gits == [0x17140000], "ITS not corrected"
+          assert len(gicc) == 8, "CPU count must stay at 8"
+          assert gicc == [0x17180000 + i * 0x40000 for i in range(8)], "GICR frames wrong"
+          assert mpidr == [i * 0x100 for i in range(8)], "MPIDR not corrected"
+
+          # Nothing outside the GIC fields may have changed.
+          stock = Path("/tmp/APIC.stock.aml")
+          if stock.exists():
+              s = stock.read_bytes()
+              assert len(s) == len(d), "length changed"
+              stray = [i for i in range(len(d)) if s[i] != d[i] and i not in allowed]
+              assert not stray, f"unexpected edits at {[hex(x) for x in stray[:8]]}"
+              print(f"diff vs stock: {sum(1 for i in range(len(d)) if s[i] != d[i])} bytes, all inside GIC fields")
+          print("MADT verified OK")
+          PY
 
       - name: Build SB/NOSB UEFI for oneplus-erhai
-        run: ./build_uefi.py -d oneplus-erhai
+        run: ./build_uefi.py -d "$DEVICE"
 
       - name: Upload UEFI artifacts
         uses: actions/upload-artifact@v6
         with:
           name: uefi-images-oneplus-erhai
           path: Build/*/ci_artifacts
+          compression-level: 9
+
+      - name: Upload patched MADT
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: acpi-table-erhai
+          path: Platforms/PakalaPkg/ACPI/builtin/APIC.aml
           compression-level: 9
