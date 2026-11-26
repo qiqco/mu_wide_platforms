@@ -81,6 +81,38 @@ jobs:
           assert "PakalaPkg" in kept, "PakalaPkg must survive sanitizing"
           PY
 
+      - name: Relax stuart external-dependency gate
+        run: |
+          set -euo pipefail
+          # edk2toolext/base_abstract_invocable.py:Invoke() does:
+          #     if self.GetVerifyCheckRequired() and not VerifyEnvironment(...):
+          #         raise RuntimeError("External Dependencies ... out of date")
+          # mu_basecore release/202502 pins three tools whose exact versions are not on
+          # the public nuget feed, so stuart_update reports "failed to install this
+          # version" and the gate can never be satisfied:
+          #     edk2-acpica-iasl@20230628.0.1, mu_nasm@20016.1.1, mu-uncrustify-release@73.0.8
+          # None of them is used by an ARM64 build of this platform: ACPI ships prebuilt
+          # .aml (ACPI.inc embeds RAW sections, no ASL compilation), nasm is x86-only, and
+          # uncrustify only runs in lint jobs. GetVerifyCheckRequired() exists precisely to
+          # be overridden, so override it instead of faking the packages.
+          python3 - <<'PY'
+          from pathlib import Path
+          marker = "    from edk2toolext.invocables.edk2_update import Edk2Update"
+          patch = "\n".join([
+              marker,
+              "",
+              "    # woa-erhai: skip the external-dependency verify gate; see docs/12.",
+              "    Edk2PlatformBuild.GetVerifyCheckRequired = lambda self: False",
+          ])
+          for name in ("PlatformBuild.py", "PlatformBuildNoSb.py"):
+              path = Path("Platforms/PakalaPkg") / name
+              text = path.read_text(encoding="utf-8")
+              assert marker in text, f"import marker not found in {name}"
+              assert "GetVerifyCheckRequired" not in text, f"{name} already patched"
+              path.write_text(text.replace(marker, patch, 1), encoding="utf-8")
+              print(f"patched {name}")
+          PY
+
       - name: Stuart setup/update for PakalaPkg
         run: |
           # scripts/ci_setup.sh only runs setup/update for SurfaceDuo1Pkg, and its
