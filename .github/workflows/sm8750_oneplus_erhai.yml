@@ -50,10 +50,53 @@ jobs:
 
       - name: Show toolchain
         run: |
-          for t in iasl python3 clang gcc-aarch64-linux-gnu; do
-            command -v "$t" >/dev/null 2>&1 && echo "$t: $(command -v "$t")" || echo "::warning::$t missing"
+          for t in iasl python3 clang aarch64-linux-gnu-gcc; do
+            if command -v "$t" >/dev/null 2>&1; then echo "$t: $(command -v "$t")"; else echo "::warning::$t missing"; fi
           done
           iasl -v 2>&1 | head -3 || true
+          python3 -c "import edk2toolext, Levenshtein; print('python deps ok')" \
+            || echo "::error::python build deps missing (edk2toolext / Levenshtein)"
+
+      - name: Sanitize build_cfg
+        run: |
+          set -euo pipefail
+          # build_uefi.py:find_device_by_name() calls os.listdir(Platforms/<pkg>/Device)
+          # for EVERY build_cfg/*.json before it finds the requested device. This fork
+          # ships cfg entries whose package does not exist here (e.g. sm8650 -> LanaiPkg),
+          # which raises FileNotFoundError and kills the build in under a second.
+          # os.listdir order is arbitrary, so drop all such entries rather than one.
+          python3 - <<'PY'
+          import glob, json, os
+          stale = []
+          for cfg in sorted(glob.glob("build_cfg/*.json")):
+              pkg = json.load(open(cfg, encoding="utf-8")).get("package")
+              if not pkg or not os.path.isdir(os.path.join("Platforms", pkg, "Device")):
+                  stale.append((cfg, pkg))
+          for cfg, pkg in stale:
+              os.remove(cfg)
+              print(f"::notice::dropped {cfg} (package {pkg} not in this tree)")
+          kept = sorted(json.load(open(p, encoding="utf-8"))["package"]
+                        for p in glob.glob("build_cfg/*.json"))
+          print("remaining packages:", kept)
+          assert "PakalaPkg" in kept, "PakalaPkg must survive sanitizing"
+          PY
+
+      - name: Stuart setup/update for PakalaPkg
+        run: |
+          # scripts/ci_setup.sh only runs setup/update for SurfaceDuo1Pkg, and its
+          # update pass reports "unable to update 3 dependencies" (edk2-acpica-iasl,
+          # mu_nasm, mu-uncrustify-release). Those look SurfaceDuo/x86 specific, so
+          # prepare the package we actually build. Non-fatal: stuart re-checks deps
+          # during the build anyway, and a missing iasl does not matter here because
+          # ACPI.inc embeds prebuilt .aml files instead of compiling ASL.
+          set +e
+          for phase in --setup --update; do
+            echo "=== PlatformBuild.py $phase ==="
+            python3 Platforms/PakalaPkg/PlatformBuild.py $phase -t RELEASE 2>&1 | tail -15
+            echo "exit: ${PIPESTATUS[0]}"
+          done
+          set -e
+          echo "done (failures above are informational)"
 
       - name: Patch MADT (GIC addresses)
         run: |
@@ -158,13 +201,33 @@ jobs:
           PY
 
       - name: Build SB/NOSB UEFI for oneplus-erhai
-        run: ./build_uefi.py -d "$DEVICE"
+        run: |
+          # build_uefi.py shells out with os.system() and throws the exit codes away;
+          # when a build produces nothing it dies in ci_copy_fd_after_single_device_building
+          # with a bare "exit code 1" and no traceback. Capture the real output and
+          # republish the interesting lines as annotations so failures are diagnosable
+          # without downloading the log archive.
+          set +e
+          ./build_uefi.py -d "$DEVICE" 2>&1 | tee /tmp/build.log
+          st=${PIPESTATUS[0]}
+          set -e
+          if [ "$st" -ne 0 ]; then
+            echo "::error::build_uefi.py exited $st"
+            grep -aiE 'error|traceback|exception|failed|not found|unable' /tmp/build.log \
+              | tail -6 | while IFS= read -r line; do echo "::error::${line}"; done || true
+            exit "$st"
+          fi
 
       - name: Upload UEFI artifacts
+        if: always()
         uses: actions/upload-artifact@v6
         with:
           name: uefi-images-oneplus-erhai
-          path: Build/*/ci_artifacts
+          path: |
+            Build/*/ci_artifacts
+            Build/PakalaPkg/*.img
+            Build/PakalaPkg/*/FV/*.fd
+          if-no-files-found: warn
           compression-level: 9
 
       - name: Upload patched MADT
